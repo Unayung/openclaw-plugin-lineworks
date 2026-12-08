@@ -29,6 +29,39 @@ const DEFAULT_ACK_DELAY_MS = 5000;
 const DEFAULT_ACK_TEXT = "⋯";
 const DEFAULT_AUDIO_DURATION_MS = 10_000;
 
+// Run one dispatch at a time per session. openclaw's buffered dispatcher keeps
+// a "foreground reply fence" per session and target: once a later turn
+// delivers a visible reply, an earlier turn's final reply is dropped as stale
+// before our deliver() is called. So when a second message arrived while a
+// long task was running, the long task's answer was silently lost. Slash
+// commands (/stop, /new, /queue ...) skip the queue so they still reach the
+// running turn.
+const sessionDispatchTails = new Map<string, Promise<void>>();
+
+export async function runSerializedPerSession<T>(
+  key: string,
+  fn: () => Promise<T>,
+  log?: { info?: (msg: string) => void },
+): Promise<T> {
+  const prev = sessionDispatchTails.get(key);
+  if (prev) log?.info?.(`LINE WORKS: waiting for the previous turn in ${key} before dispatching`);
+  const run = (prev ?? Promise.resolve()).then(fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  sessionDispatchTails.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    if (sessionDispatchTails.get(key) === tail) sessionDispatchTails.delete(key);
+  }
+}
+
+export function bypassesSessionQueue(body: string | undefined): boolean {
+  return (body ?? "").trim().startsWith("/");
+}
+
 type LineWorksChannelLog = {
   info?: (...args: unknown[]) => void;
   warn?: (...args: unknown[]) => void;
@@ -260,7 +293,8 @@ export async function dispatchLineWorksInboundTurn(params: {
     }, ackDelayMs);
   }
 
-  await rt.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
+  const dispatchTurn = () =>
+    rt.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
     ctx: msgCtx,
     cfg: currentCfg,
     dispatcherOptions: {
@@ -541,6 +575,9 @@ export async function dispatchLineWorksInboundTurn(params: {
       },
     },
   });
+
+  if (bypassesSessionQueue(params.msg.body)) await dispatchTurn();
+  else await runSerializedPerSession(sessionKey, dispatchTurn, params.log);
 
   // Defensive: if the dispatcher exits without ever calling deliver, make
   // sure we don't leak the ack timer.
